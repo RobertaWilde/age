@@ -62,6 +62,22 @@ func headerMAC(fileKey []byte, hdr *format.Header) ([]byte, error) {
 	return hh.Sum(nil), nil
 }
 
+// headerBinding computes the keyed tag that binds the digest of the header
+// fields to the file key and to the payload (via the payload nonce, from
+// which the payload stream key is derived). Any change to the header fields
+// or to the payload nonce makes the tag fail to verify, before any payload
+// is decrypted.
+func headerBinding(fileKey, headerDigest, nonce []byte) ([]byte, error) {
+	h := hkdf.New(sha256.New, fileKey, nonce, []byte("header-binding"))
+	hmacKey := make([]byte, 32)
+	if _, err := io.ReadFull(h, hmacKey); err != nil {
+		return nil, err
+	}
+	hh := hmac.New(sha256.New, hmacKey)
+	hh.Write(headerDigest)
+	return hh.Sum(nil), nil
+}
+
 func streamKey(fileKey, nonce []byte) []byte {
 	h := hkdf.New(sha256.New, fileKey, nonce, []byte("payload"))
 	streamKey := make([]byte, chacha20poly1305.KeySize)

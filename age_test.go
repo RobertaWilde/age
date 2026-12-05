@@ -56,7 +56,7 @@ func ExampleEncrypt() {
 
 	fmt.Printf("Encrypted file size: %d\n", out.Len())
 	// Output:
-	// Encrypted file size: 1678
+	// Encrypted file size: 1827
 }
 
 // DO NOT hardcode the private key. Store it in a secret storage solution,

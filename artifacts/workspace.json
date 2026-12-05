@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid68156",
+  "B": "/home/dev/feedback/uid68156",
+  "sha": "77603f6edb3453ec55ba2f38daddaf54ef17243a",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "FiloSottile",
+    "repo": "age",
+    "sha": "77603f6edb3453ec55ba2f38daddaf54ef17243a"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "age",
+    "cloneUrl": "https://github.com/RobertaWilde/age.git"
+  },
+  "at": "2026-12-05T02:31:17.124Z"
+}

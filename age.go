@@ -44,6 +44,19 @@
 //
 // If decrypting an older file poses a security risk, doing so might require an
 // explicit opt-in in the API.
+//
+// # Header integrity
+//
+// Files produced by [Encrypt] and [EncryptReader] carry an optional
+// "header-bind" stanza that binds every header field (recipient stanza
+// types, arguments, and bodies, in order) to the payload, via a keyed tag
+// computed over the header digest and the payload nonce. [Decrypt] and
+// [DecryptReaderAt] verify this binding—and the header MAC—after parsing
+// the header but before decrypting any payload, and return a
+// [HeaderIntegrityError] localizing the failure if the header was tampered
+// with. The stanza is ignored by implementations that don't recognize it,
+// and files without it (produced by older versions) remain protected by the
+// header MAC, so the file format is unchanged and fully compatible.
 package age
 
 import (
@@ -55,6 +68,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strconv"
 
 	"filippo.io/age/internal/format"
 	"filippo.io/age/internal/stream"
@@ -116,7 +130,25 @@ type Stanza struct {
 const fileKeySize = 16
 const streamNonceSize = 16
 
-func encryptHdr(fileKey []byte, recipients ...Recipient) (*format.Header, error) {
+// A HeaderIntegrityError is returned by [Decrypt] and [DecryptReaderAt] when
+// the header integrity binding does not verify, indicating that the header
+// metadata was tampered with (for example a recipient stanza was deleted,
+// reordered, or modified, or the binding tag was replaced). The failure is
+// detected after parsing the header but before any payload is decrypted.
+type HeaderIntegrityError struct {
+	// Location identifies the part of the file where the integrity
+	// failure was detected, for example "header recipient stanza section"
+	// or "header-bind stanza".
+	Location string
+	// Reason describes the tampering that was detected.
+	Reason string
+}
+
+func (e *HeaderIntegrityError) Error() string {
+	return fmt.Sprintf("header integrity check failed at %s: %s", e.Location, e.Reason)
+}
+
+func encryptHdr(fileKey, nonce []byte, recipients ...Recipient) (*format.Header, error) {
 	if len(recipients) == 0 {
 		return nil, errors.New("no recipients specified")
 	}
@@ -138,12 +170,110 @@ func encryptHdr(fileKey []byte, recipients ...Recipient) (*format.Header, error)
 			hdr.Recipients = append(hdr.Recipients, (*format.Stanza)(s))
 		}
 	}
+	if err := setHeaderBinding(fileKey, nonce, hdr); err != nil {
+		return nil, fmt.Errorf("failed to compute header binding: %v", err)
+	}
 	if mac, err := headerMAC(fileKey, hdr); err != nil {
 		return nil, fmt.Errorf("failed to compute header MAC: %v", err)
 	} else {
 		hdr.MAC = mac
 	}
 	return hdr, nil
+}
+
+// setHeaderBinding attaches a header-bind stanza to the header, committing
+// to every header field (via the ordered and unordered digests) and to the
+// payload (via the nonce) under the file key. The stanza is serialized as an
+// ordinary stanza, so it is covered by the header MAC and ignored by
+// implementations that don't recognize it.
+func setHeaderBinding(fileKey, nonce []byte, hdr *format.Header) error {
+	digest := hdr.Digest()
+	tag, err := headerBinding(fileKey, digest, nonce)
+	if err != nil {
+		return err
+	}
+	hdr.Binding = &format.Stanza{
+		Type: format.BindingStanzaType,
+		Args: []string{
+			strconv.Itoa(len(hdr.Recipients)),
+			format.EncodeToString(digest),
+			format.EncodeToString(hdr.UnorderedDigest()),
+		},
+		Body: tag,
+	}
+	return nil
+}
+
+// verifyHeaderBinding checks the optional header-bind stanza against the
+// parsed header fields and the payload nonce. Legacy files without a
+// header-bind stanza are accepted and remain protected by the header MAC.
+// If the binding doesn't verify, the returned error is a
+// [HeaderIntegrityError] localizing the failure, produced before any payload
+// is decrypted.
+func verifyHeaderBinding(fileKey []byte, hdr *format.Header, nonce []byte) error {
+	s := hdr.Binding
+	if s == nil {
+		return nil
+	}
+	malformed := func() error {
+		return &HeaderIntegrityError{
+			Location: "header-bind stanza",
+			Reason:   "malformed header-bind stanza",
+		}
+	}
+	if len(s.Args) != 3 || len(s.Body) != 32 {
+		return malformed()
+	}
+	count, err := strconv.Atoi(s.Args[0])
+	if err != nil {
+		return malformed()
+	}
+	storedDigest, err := format.DecodeString(s.Args[1])
+	if err != nil || len(storedDigest) != 32 {
+		return malformed()
+	}
+	storedUnordered, err := format.DecodeString(s.Args[2])
+	if err != nil || len(storedUnordered) != 32 {
+		return malformed()
+	}
+
+	digest := hdr.Digest()
+	tag, err := headerBinding(fileKey, digest, nonce)
+	if err != nil {
+		return fmt.Errorf("failed to compute header binding: %v", err)
+	}
+	if hmac.Equal(tag, s.Body) {
+		return nil
+	}
+
+	// The binding doesn't verify: the header was tampered with. Localize
+	// the failure using the stanza count and the digests recorded in the
+	// (MAC-covered) binding stanza.
+	const stanzasLocation = "header recipient stanza section"
+	switch {
+	case count != len(hdr.Recipients):
+		return &HeaderIntegrityError{
+			Location: stanzasLocation,
+			Reason: fmt.Sprintf("recipient stanzas were deleted or added: "+
+				"the header was sealed with %d stanzas, but %d are present",
+				count, len(hdr.Recipients)),
+		}
+	case !hmac.Equal(storedDigest, digest) && hmac.Equal(storedUnordered, hdr.UnorderedDigest()):
+		return &HeaderIntegrityError{
+			Location: stanzasLocation,
+			Reason:   "recipient stanzas were reordered",
+		}
+	case !hmac.Equal(storedDigest, digest):
+		return &HeaderIntegrityError{
+			Location: stanzasLocation,
+			Reason:   "a recipient stanza was modified",
+		}
+	default:
+		return &HeaderIntegrityError{
+			Location: "header-bind stanza",
+			Reason:   "the header binding tag was replaced or forged",
+		}
+	}
 }
 
 // Encrypt encrypts a file to one or more recipients. Every recipient will be
@@ -156,7 +286,10 @@ func Encrypt(dst io.Writer, recipients ...Recipient) (io.WriteCloser, error) {
 	fileKey := make([]byte, fileKeySize)
 	rand.Read(fileKey)
 
-	hdr, err := encryptHdr(fileKey, recipients...)
+	nonce := make([]byte, streamNonceSize)
+	rand.Read(nonce)
+
+	hdr, err := encryptHdr(fileKey, nonce, recipients...)
 	if err != nil {
 		return nil, err
 	}
@@ -164,8 +297,6 @@ func Encrypt(dst io.Writer, recipients ...Recipient) (io.WriteCloser, error) {
 		return nil, fmt.Errorf("failed to write header: %w", err)
 	}
 
-	nonce := make([]byte, streamNonceSize)
-	rand.Read(nonce)
 	if _, err := dst.Write(nonce); err != nil {
 		return nil, fmt.Errorf("failed to write nonce: %w", err)
 	}
@@ -182,7 +313,10 @@ func EncryptReader(src io.Reader, recipients ...Recipient) (io.Reader, error) {
 	fileKey := make([]byte, fileKeySize)
 	rand.Read(fileKey)
 
-	hdr, err := encryptHdr(fileKey, recipients...)
+	nonce := make([]byte, streamNonceSize)
+	rand.Read(nonce)
+
+	hdr, err := encryptHdr(fileKey, nonce, recipients...)
 	if err != nil {
 		return nil, err
 	}
@@ -190,9 +324,6 @@ func EncryptReader(src io.Reader, recipients ...Recipient) (io.Reader, error) {
 	if err := hdr.Marshal(buf); err != nil {
 		return nil, fmt.Errorf("failed to prepare header: %w", err)
 	}
-
-	nonce := make([]byte, streamNonceSize)
-	rand.Read(nonce)
 
 	r, err := stream.NewEncryptReader(streamKey(fileKey, nonce), src)
 	if err != nil {
@@ -253,7 +384,7 @@ func Decrypt(src io.Reader, identities ...Identity) (io.Reader, error) {
 		return nil, fmt.Errorf("failed to read header: %w", err)
 	}
 
-	fileKey, err := decryptHdr(hdr, identities...)
+	fileKey, err := unwrapFileKey(hdr, identities...)
 	if err != nil {
 		return nil, err
 	}
@@ -261,6 +392,15 @@ func Decrypt(src io.Reader, identities ...Identity) (io.Reader, error) {
 	nonce := make([]byte, streamNonceSize)
 	if _, err := io.ReadFull(payload, nonce); err != nil {
 		return nil, fmt.Errorf("failed to read nonce: %w", err)
+	}
+
+	// Verify the header integrity binding (and the header MAC) before
+	// decrypting any of the payload.
+	if err := verifyHeaderBinding(fileKey, hdr, nonce); err != nil {
+		return nil, err
+	}
+	if err := verifyHeaderMAC(fileKey, hdr); err != nil {
+		return nil, err
 	}
 
 	return stream.NewDecryptReader(streamKey(fileKey, nonce), payload)
@@ -294,7 +434,7 @@ func DecryptReaderAt(src io.ReaderAt, encryptedSize int64, identities ...Identit
 		return nil, 0, fmt.Errorf("failed to serialize header: %w", err)
 	}
 
-	fileKey, err := decryptHdr(hdr, identities...)
+	fileKey, err := unwrapFileKey(hdr, identities...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -302,6 +442,15 @@ func DecryptReaderAt(src io.ReaderAt, encryptedSize int64, identities ...Identit
 	nonce := make([]byte, streamNonceSize)
 	if _, err := io.ReadFull(payload, nonce); err != nil {
 		return nil, 0, fmt.Errorf("failed to read nonce: %w", err)
+	}
+
+	// Verify the header integrity binding (and the header MAC) before
+	// decrypting any of the payload.
+	if err := verifyHeaderBinding(fileKey, hdr, nonce); err != nil {
+		return nil, 0, err
+	}
+	if err := verifyHeaderMAC(fileKey, hdr); err != nil {
+		return nil, 0, err
 	}
 
 	payloadOffset := int64(buf.Len()) + int64(len(nonce))
@@ -318,7 +467,29 @@ func DecryptReaderAt(src io.ReaderAt, encryptedSize int64, identities ...Identit
 	return r, plaintextSize, nil
 }
 
+// verifyHeaderMAC checks the header MAC, which authenticates every header
+// line (including the optional header-bind stanza) under the file key.
+func verifyHeaderMAC(fileKey []byte, hdr *format.Header) error {
+	if mac, err := headerMAC(fileKey, hdr); err != nil {
+		return fmt.Errorf("failed to compute header MAC: %v", err)
+	} else if !hmac.Equal(mac, hdr.MAC) {
+		return errors.New("bad header MAC")
+	}
+	return nil
+}
+
 func decryptHdr(hdr *format.Header, identities ...Identity) ([]byte, error) {
+	fileKey, err := unwrapFileKey(hdr, identities...)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyHeaderMAC(fileKey, hdr); err != nil {
+		return nil, err
+	}
+	return fileKey, nil
+}
+
+func unwrapFileKey(hdr *format.Header, identities ...Identity) ([]byte, error) {
 	if len(identities) == 0 {
 		return nil, errors.New("no identities specified")
 	}
@@ -365,12 +536,6 @@ func decryptHdr(hdr *format.Header, identities ...Identity) ([]byte, error) {
 	}
 	if fileKey == nil {
 		return nil, errNoMatch
-	}
-
-	if mac, err := headerMAC(fileKey, hdr); err != nil {
-		return nil, fmt.Errorf("failed to compute header MAC: %v", err)
-	} else if !hmac.Equal(mac, hdr.MAC) {
-		return nil, errors.New("bad header MAC")
 	}
 
 	return fileKey, nil
@@ -423,6 +588,9 @@ func ExtractHeader(src io.Reader) ([]byte, error) {
 // It is the caller's responsibility to keep track of what file the
 // returned file key decrypts, and to ensure the file key is not used
 // for any other purpose.
+//
+// Note that since a detached header doesn't include the payload nonce, the
+// header integrity binding can't be verified here; only the header MAC is.
 func DecryptHeader(header []byte, identities ...Identity) ([]byte, error) {
 	hdr, _, err := format.Parse(bytes.NewReader(header))
 	if err != nil {

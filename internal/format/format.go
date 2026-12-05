@@ -8,17 +8,32 @@ package format
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strconv"
 	"strings"
 )
 
 type Header struct {
 	Recipients []*Stanza
 	MAC        []byte
+	// Binding, if non-nil, is the optional header-bind stanza that
+	// cryptographically binds the header fields to the payload. It is
+	// kept out of Recipients so that it doesn't count towards the
+	// recipient stanza limit and isn't offered to identities, but it is
+	// still serialized as a regular stanza (and thus covered by the
+	// header MAC) for compatibility with the existing format.
+	Binding *Stanza
 }
+
+// BindingStanzaType is the type of the optional header stanza that carries
+// the header integrity binding. Implementations that don't know about it
+// simply ignore it, like any other unrecognized stanza type.
+const BindingStanzaType = "header-bind"
 
 // Stanza is assignable to age.Stanza, and if this package is made public,
 // age.Stanza can be made a type alias of this type.
@@ -157,8 +172,71 @@ func (h *Header) MarshalWithoutMAC(w io.Writer) error {
 			return err
 		}
 	}
+	if h.Binding != nil {
+		if err := h.Binding.Marshal(w); err != nil {
+			return err
+		}
+	}
 	_, err := fmt.Fprintf(w, "%s", footerPrefix)
 	return err
+}
+
+// Digest returns the SHA-256 digest of the canonical serialization of all
+// header fields: the intro line, every recipient stanza in order, and the
+// closing line prefix. The MAC and the optional binding stanza are not
+// covered: the MAC is authenticated separately, and the binding stanza
+// carries the tag computed over this digest.
+//
+// The digest is sensitive to the order of the recipient stanzas.
+func (h *Header) Digest() []byte {
+	d := sha256.New()
+	io.WriteString(d, intro)
+	for _, r := range h.Recipients {
+		// Marshal only fails on invalid stanza strings, which can't occur
+		// in a parsed header.
+		r.Marshal(d)
+	}
+	d.Write(footerPrefix)
+	return d.Sum(nil)
+}
+
+// UnorderedDigest returns the SHA-256 digest of the sorted per-stanza
+// digests. It covers the same fields as Digest, but is independent of the
+// recipient stanza order, which allows distinguishing a reordered header
+// from a modified one when localizing an integrity failure.
+func (h *Header) UnorderedDigest() []byte {
+	digests := make([][]byte, 0, len(h.Recipients))
+	for _, r := range h.Recipients {
+		buf := &bytes.Buffer{}
+		r.Marshal(buf)
+		sum := sha256.Sum256(buf.Bytes())
+		digests = append(digests, sum[:])
+	}
+	slices.SortFunc(digests, bytes.Compare)
+	d := sha256.New()
+	for _, sum := range digests {
+		d.Write(sum)
+	}
+	return d.Sum(nil)
+}
+
+// IsBindingStanza returns whether the stanza is a well-formed header-bind
+// stanza: three arguments (recipient stanza count, ordered digest, and
+// unordered digest) and a 32-byte body (the binding tag).
+func IsBindingStanza(s *Stanza) bool {
+	if s.Type != BindingStanzaType || len(s.Args) != 3 || len(s.Body) != 32 {
+		return false
+	}
+	if n, err := strconv.Atoi(s.Args[0]); err != nil || n < 1 || n > maxRecipientStanzas {
+		return false
+	}
+	for _, a := range s.Args[1:] {
+		d, err := DecodeString(a)
+		if err != nil || len(d) != 32 {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Header) Marshal(w io.Writer) error {
@@ -352,13 +430,19 @@ func Parse(input io.Reader) (*Header, io.Reader, error) {
 			}
 			break
 		}
-		if len(h.Recipients) == maxRecipientStanzas {
-			return nil, nil, errorf("header contains more than %d recipient stanzas", maxRecipientStanzas)
-		}
-
 		s, err := sr.ReadStanza()
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to parse header: %w", err)
+		}
+		if IsBindingStanza(s) {
+			if h.Binding != nil {
+				return nil, nil, errorf("multiple %q stanzas", BindingStanzaType)
+			}
+			h.Binding = s
+			continue
+		}
+		if len(h.Recipients) == maxRecipientStanzas {
+			return nil, nil, errorf("header contains more than %d recipient stanzas", maxRecipientStanzas)
 		}
 		h.Recipients = append(h.Recipients, s)
 	}
